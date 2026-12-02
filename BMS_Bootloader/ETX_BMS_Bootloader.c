@@ -2,7 +2,7 @@
 //
 // FILE:    main.c
 //
-// TITLE:   BMS CAN Flash Kernel V1.6
+// TITLE:   BMS CAN Flash Kernel V1.7
 //
 // Created on: 8th August 2024
 //
@@ -80,12 +80,42 @@ typedef enum
 #define INITIAL_DELAY 100
 #define BEGIN_DELAY 100000L
 
+//Version / build info (CAN IDs 0x077B84 and 0x087B84, ext ID, DLC 8)
+#define BL_VER_MAJOR 1
+#define BL_VER_MINOR 7
+#define BL_VER_PATCH 0
+//Build date sent in the BL build info frame (set by hand for each release)
+#define BL_BUILD_YEAR   26          /**< Year  yy (2026 = 26) */
+#define BL_BUILD_MONTH  12          /**< Month 1..12 */
+#define BL_BUILD_DAY    2           /**< Day   1..31 */
+//CAN bit rate of the bootloader: set 250 or 500 (kbit/s). BRPREG and the version frame follow it.
+//Must match the PC flasher speed (and the application). Changing it = rebuild + new bootloader image.
+
+
+//#define BL_CAN_KBPS 250
+#define BL_CAN_KBPS 500
+
+#if BL_CAN_KBPS == 250
+#define BL_CAN_BRPREG 9             /**< CANBTC BRPREG for 250 kbit/s (TSEG1 13, TSEG2 2) */
+#elif BL_CAN_KBPS == 500
+#define BL_CAN_BRPREG 4             /**< CANBTC BRPREG for 500 kbit/s (TSEG1 13, TSEG2 2) */
+#else
+#error "BL_CAN_KBPS must be 250 or 500"
+#endif
+#define BL_CAN_KBPS_CODE (BL_CAN_KBPS / 10)  /**< CAN speed in 10 kbit/s units (25 = 250, 50 = 500) */
+#define BL_VER_MSGID 0x80077B84     /**< Version frame MSGID (ext ID 0x077B84) */
+#define BL_INFO_MSGID 0x80087B84    /**< Build info frame MSGID (ext ID 0x087B84) */
+#define BL_TX_POLL_MAX 60000        /**< TA poll limit for BL TX frames (about 5 ms) */
+#define BL_PERIOD_US 1000000        /**< Periodic BL frame period (CpuTimer1, 1 s) */
+#define BL_SECTOR_A_START 0x3F4000  /**< Flash sector A start (word address) */
+#define BL_SECTOR_A_WORDS 0x4000    /**< Flash sector A length in words */
+
 //
 // Globals
 //
 Uint16 CAN_GetWordData(void);
 Uint16 CAN_GetWordStart(void);
-Uint16 CAN_GetSize();
+Uint32 CAN_GetSize(void);
 Uint16 calcrc1(Uint8 *ptr, int count);
 void dataWriteBack(Uint16 *writeBackWord);
 void CAN_Init(void);
@@ -96,13 +126,19 @@ void sendCANMessage(Uint32 can_msg);
 bool check_packet_count(void);
 void sendENDMessage(void);
 void resetBMS();
+void sendBLFrame(Uint32 msg_id, Uint16 *data);
+void sendVersionFrame(void);
+void sendBuildFrame(void);
+void bl_periodic_send(void);
+Uint16 flash_sector_crc(void);
 
 volatile struct ECAN_REGS ECanaShadow;
 
 Uint32 packet_count = 0;
 Uint16 test_crc = 0;
+Uint16 bl_sector_crc;   // CRC16 of flash sector A, set in main() in bootloader mode
 Uint32 CAN_word_count = 0;
-Uint16 size_of_update = 0;
+Uint32 size_of_update = 0;
 typedef Uint16 (*uint16fptr)();
 uint16fptr GetWordData;
 
@@ -151,6 +187,7 @@ void main(void)
 
     if (read_flag(FLASH_FLAG) == BOOT_INIT || read_flag(FLASH_FLAG) == BOOTLOADER)
     {
+        bl_sector_crc = flash_sector_crc();   // Computed once per bootloader entry
         DELAY_US(BEGIN_DELAY);
         begin_flash_kernal();
         CopyData();
@@ -212,11 +249,19 @@ void init_bootloader(void)
     }
 
     CAN_Init();
+
+    sendVersionFrame();   // Power-up version frame
 }
 
 void begin_flash_kernal(void)
 {
-    while(CAN_GetWordStart() != 0x3269) {};
+    ConfigCpuTimer(&CpuTimer1, 90, BL_PERIOD_US);   // 1 s timer for BL frames while waiting
+    CpuTimer1Regs.TCR.bit.TSS = 0;                  // Start CPU timer 1
+
+    while(CAN_GetWordStart() != 0x3269)
+    {
+        bl_periodic_send();
+    };
 
     size_of_update = CAN_GetSize();
 
@@ -268,6 +313,7 @@ void CAN_Init()
     ECanaMboxes.MBOX3.MSGCTRL.all = 0x00000000;
     ECanaMboxes.MBOX4.MSGCTRL.all = 0x00000000;
     ECanaMboxes.MBOX5.MSGCTRL.all = 0x00000000;
+    ECanaMboxes.MBOX6.MSGCTRL.all = 0x00000000;   // BL version / build info TX mailbox (RTR/TPL bits random after reset)
 
     ECanaRegs.CANRMP.all = 0xFFFFFFFF;  // Clear all RMPn, GIFn bits
 
@@ -296,7 +342,7 @@ void CAN_Init()
 
     ECanaShadow.CANBTC.all = 0;
 
-    ECanaShadow.CANBTC.bit.BRPREG = 9; //9 = 250kbps, 4 = 500kbps
+    ECanaShadow.CANBTC.bit.BRPREG = BL_CAN_BRPREG; //set by BL_CAN_KBPS (9 = 250kbps, 4 = 500kbps)
     ECanaShadow.CANBTC.bit.TSEG2REG = 2;
     ECanaShadow.CANBTC.bit.TSEG1REG = 13;
 
@@ -350,6 +396,10 @@ void CAN_Init()
 
     ECanaRegs.CANME.bit.ME5 = 1;    // Enable MBOX4
 
+    ECanaRegs.CANMD.bit.MD6 = 0;    // Configure MBOX6 to be a transmit MBOX (BL frames)
+
+    ECanaRegs.CANME.bit.ME6 = 1;    // Enable MBOX6
+
     EDIS;
 
     return;
@@ -360,7 +410,10 @@ Uint16 CAN_GetWordStart()
    Uint16 startWord = 0;
    Uint16 startByte = 0;
 
-   while(ECanaRegs.CANRMP.bit.RMP3 == 0 && CAN_word_count == 0) {};
+   while(ECanaRegs.CANRMP.bit.RMP3 == 0 && CAN_word_count == 0)
+   {
+       bl_periodic_send();   // 1 s BL frames while waiting for the start word
+   };
 
    startWord = (Uint16)ECanaMboxes.MBOX3.MDL.byte.BYTE0;
    startByte = (Uint16)ECanaMboxes.MBOX3.MDL.byte.BYTE1;
@@ -370,19 +423,19 @@ Uint16 CAN_GetWordStart()
    return startWord;
 }
 
-Uint16 CAN_GetSize()
+Uint32 CAN_GetSize(void)
 {
-   Uint16 sizeWord = 0;
-   Uint16 sizeByte = 0;
+   Uint32 size;
 
    while(ECanaRegs.CANRMP.bit.RMP5 == 0) {};
 
-   sizeWord = (Uint16)ECanaMboxes.MBOX5.MDL.byte.BYTE0;
-   sizeByte = (Uint16)ECanaMboxes.MBOX5.MDL.byte.BYTE1;
-
-   sizeWord |= (sizeByte << 8);
-
-   return sizeWord;
+   size  = (Uint32)ECanaMboxes.MBOX5.MDL.byte.BYTE0;
+   size |= (Uint32)ECanaMboxes.MBOX5.MDL.byte.BYTE1 << 8;
+   if (ECanaMboxes.MBOX5.MSGCTRL.bit.DLC >= 3)      /* new PC tool: 3rd size byte */
+   {
+       size |= (Uint32)ECanaMboxes.MBOX5.MDL.byte.BYTE2 << 16;
+   }
+   return size;
 }
 
 Uint16 CAN_GetWordData()
@@ -619,6 +672,118 @@ void dataWriteBack(Uint16 *writeBackWord){
 
     EDIS; // Disable write access to protected registers
     indication++; //place the break point here
+}
+
+//
+// sendBLFrame - Sends one 8-byte BL frame on MBOX6 (TX), waits for TA with a poll limit.
+//
+void sendBLFrame(Uint32 msg_id, Uint16 *data)
+{
+    Uint32 poll = 0;
+
+    EALLOW;
+    ECanaMboxes.MBOX6.MSGID.all = msg_id;
+    ECanaMboxes.MBOX6.MSGCTRL.bit.DLC = 8;
+    ECanaMboxes.MBOX6.MDL.byte.BYTE0 = data[0] & 0xFF;
+    ECanaMboxes.MBOX6.MDL.byte.BYTE1 = data[1] & 0xFF;
+    ECanaMboxes.MBOX6.MDL.byte.BYTE2 = data[2] & 0xFF;
+    ECanaMboxes.MBOX6.MDL.byte.BYTE3 = data[3] & 0xFF;
+    ECanaMboxes.MBOX6.MDH.byte.BYTE4 = data[4] & 0xFF;
+    ECanaMboxes.MBOX6.MDH.byte.BYTE5 = data[5] & 0xFF;
+    ECanaMboxes.MBOX6.MDH.byte.BYTE6 = data[6] & 0xFF;
+    ECanaMboxes.MBOX6.MDH.byte.BYTE7 = data[7] & 0xFF;
+
+    ECanaRegs.CANTRS.bit.TRS6 = 1;   // Request transmission
+
+    while (ECanaRegs.CANTA.bit.TA6 != 1 && poll < BL_TX_POLL_MAX) { poll++; }
+
+    if (ECanaRegs.CANTA.bit.TA6 == 1)
+    {
+        ECanaRegs.CANTA.bit.TA6 = 1;     // Clear the transmit acknowledge
+    }
+    else
+    {
+        ECanaRegs.CANTRR.bit.TRR6 = 1;   // Timeout (no ACK on bus): cancel request and continue
+    }
+    EDIS;
+}
+
+//
+// sendVersionFrame - Sends BL version frame (0x077B84): 'B','L', version, CAN speed code, boot flag.
+//
+void sendVersionFrame(void)
+{
+    Uint16 d[8];
+
+    d[0] = 'B';
+    d[1] = 'L';
+    d[2] = BL_VER_MAJOR;
+    d[3] = BL_VER_MINOR;
+    d[4] = BL_VER_PATCH;
+    d[5] = BL_CAN_KBPS_CODE;
+    d[6] = read_flag(FLASH_FLAG) >> 8;   // Boot flag high byte
+    d[7] = 0;
+
+    sendBLFrame(BL_VER_MSGID, d);
+}
+
+//
+// sendBuildFrame - Sends BL build info frame (0x087B84): build date, sector A CRC, JUMP and PACKET flags.
+//
+void sendBuildFrame(void)
+{
+    Uint16 d[8];
+
+    d[0] = BL_BUILD_YEAR;                                                // Year yy (fixed)
+    d[1] = BL_BUILD_MONTH;                                               // Month 1..12 (fixed)
+    d[2] = BL_BUILD_DAY;                                                 // Day 1..31 (fixed)
+    d[3] = bl_sector_crc & 0xFF;                                         // Sector A CRC16 low byte
+    d[4] = bl_sector_crc >> 8;                                           // Sector A CRC16 high byte
+    d[5] = read_flag(JUMP_FLAG) & 0xFF;                                  // JUMP flag low byte
+    d[6] = read_flag(PACKET_FLAG) & 0xFF;                                // PACKET flag low byte
+    d[7] = 0;
+
+    sendBLFrame(BL_INFO_MSGID, d);
+}
+
+//
+// bl_periodic_send - Sends version and build info frames once per second while waiting for the start word.
+//
+void bl_periodic_send(void)
+{
+    if (CpuTimer1Regs.TCR.bit.TIF == 1)
+    {
+        CpuTimer1Regs.TCR.bit.TIF = 1;   // Clear the timer flag
+        sendVersionFrame();
+        sendBuildFrame();
+    }
+}
+
+//
+// flash_sector_crc - CRC-16/CCITT-FALSE over flash sector A, low byte of each word first.
+//
+Uint16 flash_sector_crc(void)
+{
+    Uint16 *p = (Uint16 *)BL_SECTOR_A_START;
+    Uint16 crc = 0xFFFF;
+    Uint16 n, k, i, b;
+
+    for (n = 0; n < BL_SECTOR_A_WORDS; n++)
+    {
+        for (k = 0; k < 2; k++)
+        {
+            b = (k == 0) ? (p[n] & 0xFF) : (p[n] >> 8);
+            crc ^= b << 8;
+            for (i = 0; i < 8; i++)
+            {
+                if (crc & 0x8000)
+                    crc = (crc << 1) ^ 0x1021;
+                else
+                    crc = crc << 1;
+            }
+        }
+    }
+    return crc;
 }
 
 void
