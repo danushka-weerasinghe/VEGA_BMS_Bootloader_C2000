@@ -92,8 +92,8 @@ typedef enum
 //Must match the PC flasher speed (and the application). Changing it = rebuild + new bootloader image.
 
 
-//#define BL_CAN_KBPS 250
-#define BL_CAN_KBPS 500
+#define BL_CAN_KBPS 250
+//#define BL_CAN_KBPS 500
 
 #if BL_CAN_KBPS == 250
 #define BL_CAN_BRPREG 9             /**< CANBTC BRPREG for 250 kbit/s (TSEG1 13, TSEG2 2) */
