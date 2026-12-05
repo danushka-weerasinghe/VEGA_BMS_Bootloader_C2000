@@ -2,7 +2,7 @@
 //
 // FILE:    main.c
 //
-// TITLE:   BMS CAN Flash Kernel V1.7
+// TITLE:   BMS CAN Flash Kernel V1.7.1
 //
 // Created on: 8th August 2024
 //
@@ -83,11 +83,11 @@ typedef enum
 //Version / build info (CAN IDs 0x077B84 and 0x087B84, ext ID, DLC 8)
 #define BL_VER_MAJOR 1
 #define BL_VER_MINOR 7
-#define BL_VER_PATCH 0
+#define BL_VER_PATCH 1
 //Build date sent in the BL build info frame (set by hand for each release)
 #define BL_BUILD_YEAR   26          /**< Year  yy (2026 = 26) */
 #define BL_BUILD_MONTH  12          /**< Month 1..12 */
-#define BL_BUILD_DAY    2           /**< Day   1..31 */
+#define BL_BUILD_DAY    5          /**< Day   1..31 */
 //CAN bit rate of the bootloader: set 250 or 500 (kbit/s). BRPREG and the version frame follow it.
 //Must match the PC flasher speed (and the application). Changing it = rebuild + new bootloader image.
 
@@ -396,6 +396,8 @@ void CAN_Init()
 
     ECanaRegs.CANME.bit.ME5 = 1;    // Enable MBOX4
 
+    ECanaMboxes.MBOX6.MSGID.all = BL_VER_MSGID;   // MSGID only writable while the mailbox is disabled (ME6 = 0 here)
+
     ECanaRegs.CANMD.bit.MD6 = 0;    // Configure MBOX6 to be a transmit MBOX (BL frames)
 
     ECanaRegs.CANME.bit.ME6 = 1;    // Enable MBOX6
@@ -682,7 +684,11 @@ void sendBLFrame(Uint32 msg_id, Uint16 *data)
     Uint32 poll = 0;
 
     EALLOW;
+    while (ECanaRegs.CANTRS.bit.TRS6 == 1 && poll < BL_TX_POLL_MAX) { poll++; }   // let a cancelled TX finish
+    poll = 0;
+    ECanaRegs.CANME.bit.ME6 = 0;          // MSGID is ignored while the mailbox is enabled
     ECanaMboxes.MBOX6.MSGID.all = msg_id;
+    ECanaRegs.CANME.bit.ME6 = 1;
     ECanaMboxes.MBOX6.MSGCTRL.bit.DLC = 8;
     ECanaMboxes.MBOX6.MDL.byte.BYTE0 = data[0] & 0xFF;
     ECanaMboxes.MBOX6.MDL.byte.BYTE1 = data[1] & 0xFF;
